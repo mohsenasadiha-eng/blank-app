@@ -176,8 +176,9 @@ if "segments" in st.session_state:
                 chosen.append({"n":idx+1,"start":start,"end":end,"hook":hook,"title":title,"text":c["text"]})
     st.subheader("3 · Montaggio ed esportazione")
     st.caption("Formato 9:16, 1080×1920, MP4 H.264/AAC. Il crop centrale è automatico: controlla che il volto resti nell'inquadratura. I sottotitoli vanno riletti.")
+    subtitles_enabled=st.checkbox("Aggiungi sottotitoli", value=False)
     if st.button("🎬 Monta i Reel selezionati",type="primary",disabled=(len(chosen)==0),use_container_width=True):
-        outdir=WORK/"exports"; outdir.mkdir(exist_ok=True)
+        outdir=Path(tempfile.mkdtemp(prefix="exports_", dir=WORK))
         manifest=[]
         progress=st.progress(0)
         for k,item in enumerate(chosen):
@@ -187,10 +188,11 @@ if "segments" in st.session_state:
             name=f"REEL_{len(manifest)+1:02}_{re.sub('[^a-zA-Z0-9]+','_',item['title']).strip('_')[:35]}.mp4"
             srt=outdir/(Path(name).stem+".srt")
             mp4=outdir/name
-            write_srt(st.session_state["words"],item["start"],item["end"],srt)
+            if subtitles_enabled:
+                write_srt(st.session_state["words"],item["start"],item["end"],srt)
             try:
-                render_clip(Path(st.session_state["source"]),item["start"],item["end"],mp4,srt)
-                manifest.append({**item,"file":name,"duration":round(item["end"]-item["start"],1),"srt":srt.name})
+                render_clip(Path(st.session_state["source"]),item["start"],item["end"],mp4,srt if subtitles_enabled else None)
+                manifest.append({**item,"file":name,"duration":round(item["end"]-item["start"],1),"srt":srt.name if subtitles_enabled else "Disattivati"})
             except Exception as e:
                 st.error(f"Errore nel render di {name}: {e}")
             progress.progress((k+1)/len(chosen))
@@ -223,7 +225,7 @@ if "segments" in st.session_state:
             st.write(f"**{m['file']}** · {m['duration']}s · {m['start']:.1f}–{m['end']:.1f}s")
             st.caption("Controlla manualmente: hook nei primi 1–2 secondi, punchline completa, risate conservate, sincronizzazione sottotitoli, volto centrato e safe zone Instagram.")
         z=Path(st.session_state["export_zip"])
-        st.download_button("⬇️ Scarica ZIP con Reel, sottotitoli e pacchetto Instagram",z.read_bytes(),file_name=z.name,mime="application/zip",use_container_width=True)
+        st.download_button("⬇️ Scarica ZIP con Reel e pacchetto Instagram",z.read_bytes(),file_name=z.name,mime="application/zip",use_container_width=True)
 
 st.divider()
 st.subheader("Workflow completo · 12 specifiche")
@@ -233,12 +235,12 @@ st.markdown("""
 3. Selezione: proposte di clip da valutare, non classifiche automatiche di comicità.
 4. Hook: suggerimento basato sul testo originale, modificabile.
 5. Editing: verticale 9:16, H.264, audio AAC.
-6. Sottotitoli: italiano, sincronizzati tramite word timestamps.
+6. Sottotitoli opzionali: italiano, sincronizzati tramite word timestamps.
 7. Durata: finestre configurabili, target 20–60 secondi.
 8. Strategia: varietà e qualità richiedono revisione editoriale.
 9. Packaging: titolo, caption, cover, hashtag e CTA.
 10. QC: checklist prima della pubblicazione.
 11. Workflow: sessione web privata e file temporanei sul server.
-12. Consegna: MP4, SRT e ZIP.
+12. Consegna: MP4, ZIP e SRT opzionale.
 """)
 st.info("Limiti della versione gratuita online: non usa ancora un modello AI per giudicare la comicità, non rileva risate o volti per zoom/reframing intelligenti, non fa color grading avanzato e non pubblica direttamente su Instagram. Ogni video viene caricato sul server per l’elaborazione; lo spazio gratuito può riavviarsi e cancellare i file temporanei. Scarica subito gli export.")
