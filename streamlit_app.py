@@ -77,6 +77,7 @@ for i,(a,b,t) in enumerate(picks):
         hook=st.text_input("Hook / titolo",t[:80],key=f"h{i}")
         if st.checkbox("Esporta",key=f"c{i}"):
             chosen.append((start,end,hook))
+subtitles_enabled=st.checkbox("Aggiungi sottotitoli", value=False)
 resolution=st.selectbox("Risoluzione",["720×1280","1080×1920"])
 if st.button("Crea Reel",disabled=not chosen):
     try:
@@ -101,12 +102,13 @@ if st.button("Crea Reel",disabled=not chosen):
                     sub.write_text("\n".join(lines),encoding="utf-8")
                     out=root/f"reel{i}.mp4"
                     vf=f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
-                    if lines:
+                    if subtitles_enabled and lines:
                         vf+=f",subtitles={sub}:force_style='FontSize=18,Outline=2,MarginV=100'"
                     with st.spinner(f"Montaggio clip {i}"):
                         run(["ffmpeg","-y","-ss",str(a),"-i",str(src),"-t",str(b-a),"-vf",vf,"-c:v","libx264","-preset","veryfast","-threads","2","-c:a","aac","-movflags","+faststart",str(out)])
                     z.write(out,out.name)
-                    z.write(sub,sub.name)
+                    if subtitles_enabled:
+                        z.write(sub,sub.name)
                     z.writestr(f"caption{i}.txt",hook+"\nSeguimi per altri pezzi di stand-up!\n#standupcomedy #standupitalia #comicita")
             st.session_state.bundle=bundle.read_bytes()
     except Exception as e:
