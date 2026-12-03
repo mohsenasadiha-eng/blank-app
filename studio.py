@@ -188,12 +188,22 @@ if not has_ffmpeg():
     st.error("FFmpeg non è disponibile sul server. Controlla che packages.txt sia stato incluso nel repository e riavvia il deploy.")
     st.stop()
 
-st.caption("Limite upload configurato: 200 MB per file. Per registrazioni più pesanti, comprimi prima il video o dividilo in parti.")
-uploaded=st.file_uploader("Carica la registrazione integrale",type=["mp4","mov","mkv","webm","m4v"])
-if uploaded:
-    source=WORK / Path(uploaded.name).name
-    source.write_bytes(uploaded.getbuffer())
+st.caption("Carica un video dalla memoria del telefono. Limite 500 MB; per il primo test usa un video breve.")
+uploaded=st.file_uploader("Carica la registrazione integrale", key="performance_upload", accept_multiple_files=False)
+if uploaded is None:
+    st.info("In attesa del video. Su Android scegli un file dalla memoria del dispositivo e attendi il completamento del caricamento.")
+else:
+    st.success(f"File ricevuto: {uploaded.name} ({uploaded.size/1024/1024:.1f} MB)")
+    source=WORK / ("input_"+Path(uploaded.name).name)
     try:
+        if uploaded.size==0:
+            raise ValueError("Il file ricevuto è vuoto")
+        if not source.exists() or st.session_state.get("upload_id")!=uploaded.file_id:
+            with st.spinner("Salvataggio del video sul server..."):
+                source.write_bytes(uploaded.getbuffer())
+            for k in ("segments","words","candidates","manifest","export_zip","export_dir","transcript","source","duration"):
+                st.session_state.pop(k,None)
+            st.session_state["upload_id"]=uploaded.file_id
         duration,width,height=probe(source)
         st.success(f"Video caricato: {uploaded.name}")
         c1,c2,c3=st.columns(3)
