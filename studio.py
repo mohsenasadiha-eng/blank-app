@@ -153,18 +153,30 @@ def face_center(src,start,end):
 
 def render_clip(src, start, end, out, srt=None, punch_time=None, smart_zoom=True):
     duration=end-start
-    center=face_center(src,start,end) if smart_zoom else 0.5
+    center=0.5
+    if smart_zoom:
+        try:
+            center=face_center(src,start,end)
+        except Exception:
+            pass
     vf=f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:x='max(0,min(iw-ow,iw*{center}-ow/2))':y='(ih-oh)/2'"
     if smart_zoom and punch_time is not None:
         p=max(0,min(duration,punch_time-start))
-        vf+=f",scale=1200:2134,crop=w=1080:h=1920:x='60':y='107',setsar=1" if duration<2 else f",scale=w='1080+120*max(0,1-abs(t-{p})/2)':h='1920+214*max(0,1-abs(t-{p})/2)':eval=frame,crop=1080:1920,setsar=1"
+        vf+=f",fps=25,zoompan=z='1+0.10*max(0,1-abs(on/25-{p})/2)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=25,setsar=1"
 
     if srt:
         escaped=str(srt).replace("\\","/").replace(":","\\:")
         vf += f",subtitles='{escaped}':force_style='FontName=Arial,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginV=250'"
-    cmd=["ffmpeg","-y","-ss",str(start),"-i",str(src),"-t",str(duration),"-vf",vf,"-c:v","libx264","-preset","veryfast","-crf","20","-c:a","aac","-b:a","192k","-movflags","+faststart",str(out)]
-    run(cmd)
-
+    cmd=["ffmpeg","-y","-filter_threads","1","-ss",str(start),"-i",str(src),"-t",str(duration),"-vf",vf,"-c:v","libx264","-preset","ultrafast","-threads","2","-pix_fmt","yuv420p","-crf","23","-c:a","aac","-b:a","192k","-movflags","+faststart",str(out)]
+    try:
+        run(cmd)
+    except RuntimeError:
+        if not smart_zoom:
+            raise
+        render_clip(src,start,end,out,srt,None,False)
+    if not out.exists() or out.stat().st_size==0:
+        raise RuntimeError("Il video esportato è vuoto")
+    
 with st.sidebar:
     st.header("Impostazioni")
     model_size=st.selectbox("Modello di trascrizione",["tiny","base","small"],index=0,help="tiny è consigliato per l’hosting gratuito. base/small possono essere lenti o superare la memoria disponibile.")
@@ -274,16 +286,26 @@ if "segments" in st.session_state:
         with zipfile.ZipFile(zip_path,"w",zipfile.ZIP_DEFLATED) as z:
             for p in outdir.iterdir():
                 if p.is_file(): z.write(p,p.name)
+        st.session_state["export_dir"]=str(outdir)
         st.session_state["export_zip"]=str(zip_path)
         st.session_state["manifest"]=manifest
-        st.success(f"Esportazione completata: {len(manifest)} Reel creati.")
+        if manifest:
+            st.success(f"Esportazione completata: {len(manifest)} Reel creati.")
+        else:
+            st.error("Nessun video creato. Controlla gli errori sopra e riprova senza zoom.")
     if st.session_state.get("manifest"):
         st.subheader("4 · Controllo qualità e consegna")
         for m in st.session_state["manifest"]:
             st.write(f"**{m['file']}** · {m['duration']}s · {m['start']:.1f}–{m['end']:.1f}s")
+            mp4=Path(st.session_state.get("export_dir",WORK/"exports"))/m["file"]
+            if mp4.is_file():
+                st.download_button("Scarica "+m["file"],mp4.read_bytes(),file_name=m["file"],mime="video/mp4",key="download_"+m["file"],on_click="ignore")
+            else:
+                st.warning("File non più disponibile: ripeti il montaggio.")
             st.caption("Controlla manualmente: hook nei primi 1–2 secondi, punchline completa, risate conservate, sincronizzazione sottotitoli, volto centrato e safe zone Instagram.")
         z=Path(st.session_state["export_zip"])
-        st.download_button("⬇️ Scarica ZIP con Reel e pacchetto Instagram",z.read_bytes(),file_name=z.name,mime="application/zip",use_container_width=True)
+        if z.is_file():
+            st.download_button("⬇️ Scarica ZIP con Reel e pacchetto Instagram",z.read_bytes(),file_name=z.name,mime="application/zip",use_container_width=True,on_click="ignore")
 
 st.divider()
 st.subheader("Workflow completo · 12 specifiche")
