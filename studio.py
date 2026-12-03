@@ -81,28 +81,84 @@ def transcribe(path, model_size):
                 words.append({"start":w.start,"end":w.end,"word":w.word})
     return segs, words, info
 
-def propose(segs, duration, min_len, max_len):
-    # Transparent baseline candidate finder: groups transcript segments into self-contained windows.
-    # It does not claim to understand joke quality; user reviews all candidates.
-    candidates=[]
-    i=0
-    while i<len(segs):
-        start=segs[i]["start"]
-        j=i
-        while j<len(segs) and segs[j]["end"]-start < max_len:
-            j+=1
-        if j==i: j+=1
-        end=segs[j-1]["end"]
-        if min_len <= end-start <= max_len:
-            text=" ".join(x["text"] for x in segs[i:j])
-            candidates.append({"start":max(0,start-1.5),"end":min(duration,end+1.5),"text":text})
-        i=max(i+1,j-1)
-    # add a few windows where audience laughter/energy can be reviewed manually
-    return candidates
+def laughter_events(audio, segs):
+    # Acoustic proxy, not a trained laughter classifier.
+    import wave
+    import numpy as np
+    events=[]
+    with wave.open(str(audio),"rb") as f:
+        rate=f.getframerate()
+        step=rate//5
+        levels=[]
+        while True:
+            raw=f.readframes(step)
+            if not raw: break
+            x=np.frombuffer(raw,dtype="<i2").astype(np.float32)/32768
+            levels.append(float(np.sqrt(np.mean(x*x))))
+    if not levels: return []
+    floor=max(0.008,float(np.percentile(levels,60))*0.85)
+    for s in segs:
+        t=s["end"]
+        lo=max(0,int(t*5)); hi=min(len(levels),lo+20)
+        next_start=next((q["start"] for q in segs if q["start"]>=t),t+4)
+        hi=min(hi,int(next_start*5))
+        if hi-lo<3: continue
+        hits=[i for i in range(lo,hi) if levels[i]>floor]
+        if len(hits)>=3:
+            events.append((t,min(next_start,(hits[-1]+1)/5),len(hits)/(hi-lo)))
+    return events
 
-def render_clip(src, start, end, out, srt=None):
+def propose(segs, duration, min_len, max_len, events=()):
+    candidates=[]
+    for i,s in enumerate(segs):
+        end=s["end"]
+        reactions=[e for e in events if abs(e[0]-end)<0.3]
+        tail=max([end+1.5]+[e[1]+0.5 for e in reactions])
+        b=min(duration,tail)
+        j=i
+        while j>0 and b-segs[j]["start"]<min_len+5 and b-segs[j-1]["start"]<=max_len-1:
+            j-=1
+        a=max(0,segs[j]["start"]-0.7)
+        if not min_len<=b-a<=max_len: continue
+        text=" ".join(x["text"] for x in segs[j:i+1])
+        punch=s["text"]
+        score=round(30+40*max([0]+[e[2] for e in reactions])+10*bool(re.search(r"[!?]",punch))+10*bool(re.search(r"\\b(ma|invece|però|alla fine)\\b",punch,re.I)))
+        candidates.append(dict(start=a,end=b,text=text,score=score,hook=segs[j]["text"][:90],punch=punch,reaction=bool(reactions),punch_time=end))
+    selected=[]
+    for x in sorted(candidates,key=lambda x:x["score"],reverse=True):
+        if all(max(0,min(x["end"],y["end"])-max(x["start"],y["start"]))<0.5*min(x["end"]-x["start"],y["end"]-y["start"]) for y in selected):
+            selected.append(x)
+        if len(selected)>=10: break
+    return selected
+
+def face_center(src,start,end):
+    import cv2
+    cap=cv2.VideoCapture(str(src))
+    detector=cv2.CascadeClassifier(cv2.data.haarcascades+"haarcascade_frontalface_default.xml")
+    centers=[]
+    try:
+        for t in (start,(start+end)/2,max(start,end-0.5)):
+            cap.set(cv2.CAP_PROP_POS_MSEC,t*1000)
+            ok,frame=cap.read()
+            if not ok: continue
+            h,w=frame.shape[:2]
+            small=cv2.resize(frame,(480,max(1,int(h*480/w))))
+            faces=detector.detectMultiScale(cv2.cvtColor(small,cv2.COLOR_BGR2GRAY),1.1,5)
+            if len(faces):
+                x,y,fw,fh=max(faces,key=lambda f:f[2]*f[3])
+                centers.append((x+fw/2)/480)
+    finally:
+        cap.release()
+    return sorted(centers)[len(centers)//2] if centers else 0.5
+
+def render_clip(src, start, end, out, srt=None, punch_time=None, smart_zoom=True):
     duration=end-start
-    vf="scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+    center=face_center(src,start,end) if smart_zoom else 0.5
+    vf=f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:x='max(0,min(iw-ow,iw*{center}-ow/2))':y='(ih-oh)/2'"
+    if smart_zoom and punch_time is not None:
+        p=max(0,min(duration,punch_time-start))
+        vf+=f",scale=1200:2134,crop=w=1080:h=1920:x='60':y='107',setsar=1" if duration<2 else f",scale=w='1080+120*max(0,1-abs(t-{p})/2)':h='1920+214*max(0,1-abs(t-{p})/2)':eval=frame,crop=1080:1920,setsar=1"
+
     if srt:
         escaped=str(srt).replace("\\","/").replace(":","\\:")
         vf += f",subtitles='{escaped}':force_style='FontName=Arial,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginV=250'"
@@ -146,7 +202,7 @@ if uploaded:
                 st.session_state["duration"]=duration
                 st.session_state["segments"]=segs
                 st.session_state["words"]=words
-                st.session_state["candidates"]=propose(segs,duration,min_len,max_len)
+                st.session_state["candidates"]=propose(segs,duration,min_len,max_len,laughter_events(audio,segs))
                 st.session_state["transcript"]="\n".join(f'[{x["start"]:.1f}s–{x["end"]:.1f}s] {x["text"]}' for x in segs)
             except Exception as e:
                 st.error(f"Analisi non completata: {e}")
@@ -155,7 +211,7 @@ if uploaded:
 if "segments" in st.session_state:
     st.divider()
     st.subheader("1 · Analisi e trascrizione")
-    st.caption("La trascrizione copre tutto il video. Le finestre proposte non sono una valutazione AI della comicità: ascolta i passaggi e verifica contesto, risate e punchline.")
+    st.caption("La trascrizione copre tutto il video. Le clip sono ordinate con indizi testuali e picchi audio compatibili con risate; il punteggio è una stima, non una misura certa della comicità.")
     with st.expander("Apri trascrizione integrale",expanded=False):
         st.text_area("Trascrizione con timestamp",st.session_state["transcript"],height=260)
     candidates=st.session_state["candidates"]
@@ -167,15 +223,17 @@ if "segments" in st.session_state:
     for idx,c in enumerate(candidates):
         with st.expander(f"Clip candidata {idx+1:02} · {c['start']:.1f}s – {c['end']:.1f}s",expanded=(idx==0)):
             st.write(c["text"])
+            st.write(f"Punteggio indicativo: {c['score']} · Possibile punchline: {c['punch']} · Reazione audio: {c['reaction']}")
             a,b=st.columns(2)
             start=a.number_input("Inizio (secondi)",min_value=0.0,max_value=float(st.session_state["duration"]),value=float(c["start"]),step=0.5,key=f"s{idx}")
             end=b.number_input("Fine (secondi)",min_value=0.0,max_value=float(st.session_state["duration"]),value=float(c["end"]),step=0.5,key=f"e{idx}")
-            hook=st.text_input("Hook / frase iniziale (solo parole realmente pronunciate)",value=(c["text"][:90]),key=f"h{idx}")
+            hook=st.text_input("Hook / frase iniziale (solo parole realmente pronunciate)",value=c["hook"],key=f"h{idx}")
             title=st.text_input("Titolo Reel",value=f"Stand-up clip {idx+1}",key=f"t{idx}")
-            if st.checkbox("Seleziona per il montaggio",value=False,key=f"c{idx}"):
-                chosen.append({"n":idx+1,"start":start,"end":end,"hook":hook,"title":title,"text":c["text"]})
+            if st.checkbox("Seleziona per il montaggio",value=(idx<3),key=f"c{idx}"):
+                chosen.append({"n":idx+1,"start":start,"end":end,"hook":hook,"title":title,"text":c["text"],"punch_time":c["punch_time"]})
     st.subheader("3 · Montaggio ed esportazione")
     st.caption("Formato 9:16, 1080×1920, MP4 H.264/AAC. Il crop centrale è automatico: controlla che il volto resti nell'inquadratura. I sottotitoli vanno riletti.")
+    smart_zoom=st.checkbox("Zoom automatico e centratura volto",value=True)
     subtitles_enabled=st.checkbox("Aggiungi sottotitoli", value=False)
     if st.button("🎬 Monta i Reel selezionati",type="primary",disabled=(len(chosen)==0),use_container_width=True):
         outdir=Path(tempfile.mkdtemp(prefix="exports_", dir=WORK))
@@ -191,7 +249,7 @@ if "segments" in st.session_state:
             if subtitles_enabled:
                 write_srt(st.session_state["words"],item["start"],item["end"],srt)
             try:
-                render_clip(Path(st.session_state["source"]),item["start"],item["end"],mp4,srt if subtitles_enabled else None)
+                render_clip(Path(st.session_state["source"]),item["start"],item["end"],mp4,srt if subtitles_enabled else None,item["punch_time"],smart_zoom)
                 manifest.append({**item,"file":name,"duration":round(item["end"]-item["start"],1),"srt":srt.name if subtitles_enabled else "Disattivati"})
             except Exception as e:
                 st.error(f"Errore nel render di {name}: {e}")
@@ -243,4 +301,4 @@ st.markdown("""
 11. Workflow: sessione web privata e file temporanei sul server.
 12. Consegna: MP4, ZIP e SRT opzionale.
 """)
-st.info("Limiti della versione gratuita online: non usa ancora un modello AI per giudicare la comicità, non rileva risate o volti per zoom/reframing intelligenti, non fa color grading avanzato e non pubblica direttamente su Instagram. Ogni video viene caricato sul server per l’elaborazione; lo spazio gratuito può riavviarsi e cancellare i file temporanei. Scarica subito gli export.")
+st.info("Limiti della versione gratuita online: usa euristiche per stimare comicità e possibili risate, e rilevamento frontale del volto per centratura e zoom temporizzato; non riconosce le emozioni, non fa color grading avanzato e non pubblica direttamente su Instagram. Ogni video viene caricato sul server per l’elaborazione; lo spazio gratuito può riavviarsi e cancellare i file temporanei. Scarica subito gli export.")
